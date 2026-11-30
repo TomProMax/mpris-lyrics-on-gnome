@@ -13,7 +13,9 @@ Lyrics sources:
 
 Candidates are scored and the highest total wins.
 
-Single-threaded: no deadlocks, no GIL issues.
+Track changes are detected by polling MPRIS every second, while lyric
+fetching runs in a worker thread so a slow network request never delays
+showing the next track's title.
 
 Usage: mpris-lyrics-pipe [output_path]
   Default output path: /tmp/mpris-lyrics
@@ -28,12 +30,14 @@ import hashlib
 import html
 import json
 import os
+import queue
 import random
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -1768,6 +1772,39 @@ def main():
     known_buses = set()
     previous_playing = set()
 
+    # Lyrics are fetched in one background worker. Each track change bumps
+    # the token, so a slow response for a previous track is discarded instead
+    # of delaying the new title or blocking the polling loop.
+    fetch_token = 0
+    fetch_results = {}
+    fetch_lock = threading.Lock()
+    fetch_queue = queue.Queue()
+    no_fetch = object()
+
+    def fetch_worker():
+        while True:
+            token, artist, title, length_ms, index = fetch_queue.get()
+            # Keep only the newest pending track when several were skipped.
+            while True:
+                try:
+                    token, artist, title, length_ms, index = (
+                        fetch_queue.get_nowait()
+                    )
+                except queue.Empty:
+                    break
+            try:
+                result = fetch_lyrics(artist, title, length_ms, index)
+            except Exception as exc:  # a source bug must not stop the pipe
+                log(f"Lyrics fetch error: {type(exc).__name__}: {exc}")
+                result = []
+            with fetch_lock:
+                if token == fetch_token:
+                    fetch_results[token] = result
+
+    threading.Thread(
+        target=fetch_worker, name="lyrics-fetch", daemon=True
+    ).start()
+
     def current_position_ms():
         if not is_playing:
             return position_base_ms
@@ -1861,8 +1898,10 @@ def main():
                 else:
                     was_playing = is_playing
                     track_key = state.get("track_key")
+                    changed_track = False
 
                     if track_key != current_track_key:
+                        changed_track = True
                         current_track_key = track_key
                         current_title = apply_script_text(
                             state.get("title") or ""
@@ -1875,28 +1914,24 @@ def main():
 
                         if state.get("title"):
                             log(f"Track changed: {state.get('label')}")
-                            if status == "Playing":
-                                show_playing_placeholder()
-                            lines = fetch_lyrics(
+                        # Chromium-based players report Stopped for a moment
+                        # on every switch, before they report Playing. Show
+                        # the new title immediately instead of waiting for
+                        # the fetch or the next poll.
+                        if status != "Paused":
+                            show_playing_placeholder()
+                        if state.get("title"):
+                            with fetch_lock:
+                                fetch_token += 1
+                                token = fetch_token
+                                fetch_results.clear()
+                            fetch_queue.put((
+                                token,
                                 state.get("artist", ""),
                                 state.get("title", ""),
                                 state.get("length_ms"),
                                 local_index,
-                            )
-                            line_times = [item[0] for item in lines]
-                            if lines:
-                                index = find_line_index(
-                                    line_times,
-                                    position_base_ms + LYRICS_OFFSET_MS,
-                                )
-                                line_index = index
-                                if status == "Playing":
-                                    if index >= 0:
-                                        set_output(lines[index][1])
-                                    else:
-                                        show_playing_placeholder()
-                            elif status == "Playing":
-                                show_playing_placeholder()
+                            ))
                     else:
                         if state.get("position_ms") is not None:
                             position_base_ms = state["position_ms"]
@@ -1916,11 +1951,26 @@ def main():
                         if status == "Paused":
                             set_output("\u23f8 Paused")
                         elif status == "Stopped":
-                            set_output("\u23f9 Stopped")
+                            # Keep the just-shown title during the brief
+                            # Stopped -> Playing transition on track switch.
+                            if not changed_track:
+                                set_output("\u23f9 Stopped")
                         else:
                             set_output("")
 
             next_poll = now + POLL_INTERVAL
+
+        with fetch_lock:
+            fetched = fetch_results.pop(fetch_token, no_fetch)
+        if fetched is not no_fetch:
+            lines = fetched
+            line_times = [item[0] for item in lines]
+            line_index = -2
+            if is_playing:
+                if lines:
+                    show_current_line()
+                else:
+                    show_playing_placeholder()
 
         if is_playing and lines:
             show_current_line()
