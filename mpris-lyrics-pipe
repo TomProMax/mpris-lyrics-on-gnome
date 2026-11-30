@@ -1766,6 +1766,7 @@ def main():
     line_times = []
     line_index = -2
     current_title = ""
+    current_artist = ""
     position_base_ms = 0
     position_base_mono = time.monotonic()
     next_poll = 0.0
@@ -1824,15 +1825,22 @@ def main():
         line_index = index
         if index >= 0:
             set_output(lines[index][1])
-        elif current_title:
+        elif current_title or current_artist:
             # Lyrics are available, but the first line has not started yet.
-            set_output(current_title)
+            set_output(current_label())
         else:
             set_output("\u266b")
 
+    def current_label():
+        # Placeholder before the first lyric line, when no lyrics matched,
+        # or right after switching songs: "title - artist".
+        return " - ".join(
+            part for part in (current_title, current_artist) if part
+        ) or "\u266b"
+
     def show_playing_placeholder():
-        # During an intro or when no lyrics matched, show the song title.
-        set_output(current_title or "\u266b")
+        # During an intro or when no lyrics matched, show title - artist.
+        set_output(current_label())
 
     while True:
         now = time.monotonic()
@@ -1866,6 +1874,7 @@ def main():
                 current_player = chosen
                 current_track_key = None
                 current_title = ""
+                current_artist = ""
                 lines = []
                 line_times = []
                 line_index = -2
@@ -1882,6 +1891,7 @@ def main():
             if not chosen:
                 is_playing = False
                 current_title = ""
+                current_artist = ""
                 line_index = -2
                 set_output("\u23f9 No player")
             else:
@@ -1893,6 +1903,7 @@ def main():
                 if status is None:
                     is_playing = False
                     current_title = ""
+                    current_artist = ""
                     line_index = -2
                     set_output("")
                 else:
@@ -1905,6 +1916,9 @@ def main():
                         current_track_key = track_key
                         current_title = apply_script_text(
                             state.get("title") or ""
+                        )
+                        current_artist = apply_script_text(
+                            state.get("artist") or ""
                         )
                         lines = []
                         line_times = []
