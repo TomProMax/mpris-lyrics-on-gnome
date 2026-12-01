@@ -803,7 +803,20 @@ def lyric_quality_score(lines, length_ms):
 
     density = len(non_empty) / len(lines)
     density_score = int(40 * density)
-    return line_score + coverage + density_score
+
+    # A timeline whose first lyric only starts past ~55% of the song is
+    # usually broken (for example an LRCLIB upload with the whole text
+    # compressed into the outro). Penalize it so a correctly timed source
+    # wins, while still allowing it as the only available fallback.
+    late_start_penalty = 0
+    if length_ms and length_ms > 0:
+        first_time = next(
+            (timestamp for timestamp, text in lines if text.strip()), 0
+        )
+        if first_time > max(90000, int(length_ms * 0.55)):
+            late_start_penalty = 70
+
+    return max(0, line_score + coverage + density_score - late_start_penalty)
 
 
 CREDIT_ROLES_ZH = (
